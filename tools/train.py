@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Train an RCNN net (version 1: 768 inputs; version 2: king buckets) from 100-byte datagen records.
 Uses CUDA, Apple MPS or CPU. --init warm-starts from the previous net, which is how rounds build on each other."""
-import argparse, copy, struct, sys, time
+import argparse, os, queue, resource, struct, sys, threading, time
 import numpy as np, torch, torch.nn.functional as F
 
 def features(recs, v2):
@@ -42,6 +42,58 @@ def save_net(path, ver, w, b, wo, bo):
     head = b'RCNN' + struct.pack('<II', ver, w.shape[1]) + (struct.pack('<I', w.shape[0] - 1) if ver == 2 else b'')
     open(path, 'wb').write(head + q(w[:-1], 255) + q(b, 255) + q(wo, 256) + struct.pack('<i', int(round(float(bo) * 255 * 256))))
 
+BLOCK = 8192  # records read from disk in one piece
+
+class Data:
+    """Records stay on disk. A shuffle buffer is built from many random blocks, so memory use does not grow with the file."""
+    def __init__(self, files, seed):
+        self.files = files
+        self.blocks = []
+        for f, path in enumerate(files):
+            n = os.path.getsize(path) // 100
+            self.blocks += [(f, start, min(BLOCK, n - start)) for start in range(0, n, BLOCK)]
+        self.total = sum(b[2] for b in self.blocks)
+        rng = np.random.default_rng(seed)
+        order = rng.permutation(len(self.blocks))
+        # Hold out about 2% of blocks (at most 2 million positions). Tiny files hold out the end instead.
+        k = min(max(1, len(order) // 50), 2_000_000 // BLOCK)
+        if len(self.blocks) > 1:
+            self.val = [self.blocks[i] for i in order[:k]]
+            self.train = [self.blocks[i] for i in order[k:]]
+        else:
+            f, start, n = self.blocks[0]; cut = n - max(1, n // 20)
+            self.train, self.val = [(f, 0, cut)], [(f, cut, n - cut)]
+
+    def read(self, blocks):
+        return np.concatenate([np.fromfile(self.files[f], np.uint8, n * 100, offset=start * 100) for f, start, n in sorted(blocks)]).reshape(-1, 100)
+
+def targets(recs, lam):
+    score = recs[:, 98:100].copy().view('<i2')[:, 0].astype(np.float32)
+    res = recs[:, 97].astype(np.float32) / 2
+    res = np.where(recs[:, 96] == 0, res, 1 - res)
+    return (lam / (1 + np.exp(-score / 400)) + (1 - lam) * res).astype(np.float32)
+
+def batches(data, blocks, a, rng=None):
+    """Yield (features, targets), prepared on a background thread so the GPU is not kept waiting."""
+    q = queue.Queue(maxsize=8)
+    per_buffer = max(1, a.buffer // BLOCK)
+    def work():
+        try:
+            order = rng.permutation(len(blocks)) if rng is not None else np.arange(len(blocks))
+            for i in range(0, len(order), per_buffer):
+                buf = data.read([blocks[j] for j in order[i:i + per_buffer]])
+                idx = rng.permutation(len(buf)) if rng is not None else np.arange(len(buf))
+                for j in range(0, len(idx), a.batch):
+                    r = buf[idx[j:j + a.batch]]
+                    q.put((features(r, a.version == 2), targets(r, a.lam)))
+            q.put(None)
+        except BaseException as e:
+            q.put(e)
+    threading.Thread(target=work, daemon=True).start()
+    while (item := q.get()) is not None:
+        if isinstance(item, BaseException): raise item
+        yield item
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('data', nargs='+'); ap.add_argument('--out', required=True); ap.add_argument('--init', default='')
@@ -49,60 +101,55 @@ def main():
     ap.add_argument('--epochs', type=int, default=25); ap.add_argument('--batch', type=int, default=16384)
     ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--lambda', dest='lam', type=float, default=1.0)
     ap.add_argument('--threads', type=int, default=0); ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--buffer', type=int, default=4_000_000, help='positions held in RAM for shuffling (100 bytes each)')
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     if a.threads: torch.set_num_threads(a.threads)
     dev = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
-    maps = [np.memmap(f, np.uint8, 'r') for f in a.data]
-    data = [m[:len(m) // 100 * 100].reshape(-1, 100) for m in maps]
-    total = sum(map(len, data))
-    assert total >= 1000, 'need at least 1000 positions'
-    X = np.empty((total, 2, 32), np.int16); score = np.empty(total, np.float32); res = np.empty(total, np.float32); o = 0
-    for d in data:
-        for i in range(0, len(d), 200000):
-            c = np.array(d[i:i + 200000]); n = len(c)
-            X[o:o + n] = features(c, a.version == 2); score[o:o + n] = c[:, 98:100].copy().view('<i2')[:, 0]; res[o:o + n] = c[:, 97] / 2
-            o += n
-    stm = np.concatenate([np.array(d[:, 96]) for d in data])
-    res = np.where(stm == 0, res, 1 - res)
-    target = (a.lam / (1 + np.exp(-score / 400)) + (1 - a.lam) * res).astype(np.float32)
-    # Hold out whole blocks of positions, spread over all files, so validation games are not trained on.
+    data = Data(a.data, a.seed)
+    assert data.total >= 1000, 'need at least 1000 positions'
     rng = np.random.default_rng(a.seed)
-    block = np.arange(total) // 512
-    held = rng.random(block[-1] + 1) < 0.05
-    if not held.any(): held[-1] = True
-    val, train = np.flatnonzero(held[block]), np.flatnonzero(~held[block])
     inputs = 8 * 768 if a.version == 2 else 768
     w = torch.randn(inputs + 1, a.hidden) * 0.05; b = torch.full((a.hidden,), 0.1); wo = torch.randn(2 * a.hidden) * 0.05; bo = torch.zeros(())
     if a.init:
         ver, h, iw, ib, iwo, ibo = load_net(a.init)
-        if (ver, h) == (a.version, a.hidden):
-            w[:-1] = torch.from_numpy(iw.copy()); b = torch.from_numpy(ib.copy()); wo = torch.from_numpy(iwo.copy()); bo = torch.tensor(float(ibo))
-            print('warm start from', a.init)
-        else:
+        if (ver, h) != (a.version, a.hidden):
             sys.exit(f'--init is version {ver} hidden {h}; match it or drop --init')
+        w[:-1] = torch.from_numpy(iw.copy()); b = torch.from_numpy(ib.copy()); wo = torch.from_numpy(iwo.copy()); bo = torch.tensor(float(ibo))
+        print('warm start from', a.init)
     w[-1] = 0
     params = [p.to(dev).requires_grad_(True) for p in (w, b, wo, bo)]
     w, b, wo, bo = params
     opt = torch.optim.Adam(params, lr=a.lr)
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs, eta_min=a.lr / 10)
-    def loss_of(idx):
-        x = torch.from_numpy(X[idx].astype(np.int64)).to(dev)
-        acc = F.embedding_bag(x.reshape(-1, 32), w, mode='sum', padding_idx=inputs).reshape(len(idx), 2, -1) + b
-        out = acc.clamp(0, 1).reshape(len(idx), -1) @ wo + bo
-        return ((torch.sigmoid(out) - torch.from_numpy(target[idx]).to(dev)) ** 2).mean()
+    def loss_of(x, t):
+        x = torch.from_numpy(x.astype(np.int64)).to(dev)
+        acc = F.embedding_bag(x.reshape(-1, 32), w, mode='sum', padding_idx=inputs).reshape(len(t), 2, -1) + b
+        out = acc.clamp(0, 1).reshape(len(t), -1) @ wo + bo
+        return ((torch.sigmoid(out) - torch.from_numpy(t).to(dev)) ** 2).mean()
     @torch.no_grad()
-    def validate(): return sum(float(loss_of(val[i:i + a.batch])) * len(val[i:i + a.batch]) for i in range(0, len(val), a.batch)) / len(val)
-    best, state = validate(), [p.detach().clone() for p in params]
-    print(f'device {dev}: {len(train)} train, {len(val)} validation, starting val loss {best:.6f}', flush=True)
+    def validate():
+        total = count = 0
+        for x, t in batches(data, data.val, a):
+            total += float(loss_of(x, t)) * len(t); count += len(t)
+        return total / count
+    best = validate()
+    save_net(a.out, a.version, *params)
+    n_train = sum(x[2] for x in data.train)
+    print(f'device {dev}: {n_train} train, {data.total - n_train} validation, starting val loss {best:.6f}', flush=True)
     for ep in range(1, a.epochs + 1):
-        t = time.time(); rng.shuffle(train)
-        for i in range(0, len(train), a.batch):
-            opt.zero_grad(set_to_none=True); loss_of(train[i:i + a.batch]).backward(); opt.step()
+        t0 = last = time.time(); done = 0
+        for x, t in batches(data, data.train, a, rng):
+            opt.zero_grad(set_to_none=True); loss_of(x, t).backward(); opt.step()
             with torch.no_grad(): w.clamp_(-1.98, 1.98); w[-1] = 0
+            done += len(t)
+            if time.time() - last > 30:
+                last = time.time(); print(f'  epoch {ep}: {done / n_train:.1%}, {done / (last - t0):,.0f} positions/s', flush=True)
         sch.step(); v = validate()
-        if v < best: best, state = v, [p.detach().clone() for p in params]
-        print(f'epoch {ep} val {v:.6f} ({time.time() - t:.1f}s)', flush=True)
-    save_net(a.out, a.version, *state)
-    print('best val', f'{best:.6f}', '->', a.out)
+        note = ''
+        if v < best: best = v; save_net(a.out, a.version, *params); note = ' saved'  # kept even if the run is stopped later
+        print(f'epoch {ep} val {v:.6f} ({time.time() - t0:.1f}s){note}', flush=True)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 3 if sys.platform == 'darwin' else 1024 ** 2)
+    print('best val', f'{best:.6f}', '->', a.out, f'| peak RAM {peak:.1f} GB')
+
 if __name__ == '__main__': main()

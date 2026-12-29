@@ -3,7 +3,7 @@ import json, queue, random, subprocess, threading, os, sys, chess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 events, states = queue.Queue(), queue.Queue()
 board, moves, result = chess.Board(), [], {'bot_moves': 0, 'challenge': None}
-def state(status='started'): return {'type': 'gameState', 'moves': ' '.join(moves), 'wtime': 600000, 'btime': 600000, 'winc': 5000, 'binc': 5000, 'status': status}
+def state(status='started'): return {'type': 'gameState', 'moves': ' '.join(moves), 'wtime': 600000, 'btime': 600000, 'winc': 5000, 'binc': 5000, 'status': status, **({'winner': 'black' if board.turn else 'white'} if status == 'mate' else {})}
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send(self, obj): self.wfile.write((json.dumps(obj) + '\n').encode()); self.wfile.flush()
@@ -32,5 +32,5 @@ srv = ThreadingHTTPServer(('127.0.0.1', 8765), H); srv.daemon_threads = True
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = dict(os.environ, LICHESS_TOKEN='x', LICHESS_URL='http://127.0.0.1:8765', CHALLENGE_AI='8', CHALLENGE_TIME='600+5', MOVE_TIME_MS='200', NNUE_FILE=sys.argv[1])
 p = subprocess.run(['target/release/lichess'], env=env, timeout=90, capture_output=True, text=True)
-print(p.stdout[:300], p.stderr[-300:]); print(result, 'exit', p.returncode)
+print(p.stdout[:700] + "\n...\n" + p.stdout[-400:], p.stderr[-300:]); print(result, 'exit', p.returncode)
 sys.exit(0 if p.returncode == 0 and result['bot_moves'] >= 1 else 1)

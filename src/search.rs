@@ -282,6 +282,7 @@ impl<'a> Searcher<'a> {
     }
 
     /// Iterative deepening with aspiration windows. Returns (best move, ponder move, score, depth).
+    pub fn nodes(&self) -> u64 { self.nodes }
     pub fn go(&mut self, root: &Board) -> (Move, Move, i32, i32) {
         self.start = Instant::now(); self.nodes = 0; self.stopped = false; self.seldepth = 0; self.completed = 0;
         let legal = root.legal();
@@ -314,13 +315,17 @@ impl<'a> Searcher<'a> {
                 if self.verbose {
                     let t = self.start.elapsed().as_millis() as u64;
                     let n = self.sh.nodes.load(Relaxed).max(self.nodes);
-                    let sc = if score.abs() >= MATE_BOUND { format!("mate {}", if score > 0 { (MATE - score + 1) / 2 } else { -(MATE + score) / 2 }) } else { format!("cp {score}") };
-                    println!("info depth {depth} seldepth {} multipv {} score {sc} nodes {n} nps {} hashfull {} time {t} pv {}",
-                        self.seldepth, line + 1, n * 1000 / t.max(1), self.sh.tt.hashfull(), self.pv[0].iter().map(|&m| uci(m)).collect::<Vec<_>>().join(" "));
+                    let sc = if score.abs() >= MATE_BOUND { format!("mate {}", if score > 0 { (MATE - score + 1) / 2 } else { -(MATE + score + 1) / 2 }) } else { format!("cp {score}") };
+                    // Same layout as Gossan. `multipv` appears only when more than one line was asked for.
+                    let line_no = if self.multipv > 1 { format!(" multipv {}", line + 1) } else { String::new() };
+                    println!("info depth {depth}{line_no} score {sc} nodes {n} nps {} time {t} pv {}",
+                        n * 1000 / t.max(1), self.pv[0].iter().take(10).map(|&m| uci(m)).collect::<Vec<_>>().join(" "));
                 }
             }
             if self.stopped { break; }
             self.completed = depth;
+            // Like Gossan, stop once a mate we deliver has been searched to its full length (timed searches only).
+            if lines == 1 && self.lim.hard_ms != u64::MAX && !self.sh.pondering.load(Relaxed) && result.2 >= MATE_BOUND && depth >= MATE - result.2 { break; }
             if self.nodes >= self.lim.nodes { break; }
             if self.main && !self.sh.pondering.load(Relaxed) && self.lim.soft_ms != u64::MAX {
                 let scale = if legal.len() == 1 { 0.1 } else { 1.4 - 0.1 * (stable.min(8) as f64) };

@@ -21,10 +21,10 @@ impl Engine {
     fn position(&mut self, w: &[&str]) {
         let moves_at = w.iter().position(|&x| x == "moves").unwrap_or(w.len());
         let board = if w.get(1) == Some(&"fen") { Board::from_fen(&w[2..moves_at].join(" ")) } else { Some(Board::startpos()) };
-        let Some(mut board) = board else { println!("info string invalid fen"); return };
+        let Some(mut board) = board else { println!("info string Invalid FEN: {}", w[2..moves_at].join(" ")); return };
         let mut keys = Vec::new();
         for s in w.iter().skip(moves_at + 1) {
-            let Some(m) = board.parse_move(s) else { println!("info string illegal move {s}"); break };
+            let Some(m) = board.parse_move(s) else { println!("info string Invalid move: {s}"); break };
             keys.push(board.hash); board = board.make(m).unwrap();
         }
         self.board = board; self.keys = keys;
@@ -74,7 +74,7 @@ impl Engine {
                 while sh.pondering.load(Relaxed) && !sh.stop.load(Relaxed) { std::thread::sleep(std::time::Duration::from_millis(1)); }
                 sh.stop.store(true, Relaxed);
                 if let Some(line) = report { println!("{line}"); }
-                if r.1 != 0 { println!("bestmove {} ponder {}", uci(r.0), uci(r.1)); } else { println!("bestmove {}", uci(r.0)); }
+                println!("bestmove {}", uci(r.0));
             });
             ss
         }).unwrap());
@@ -118,10 +118,12 @@ pub fn run() {
                 }
             }
             "difficulties" => println!("difficulties {}", crate::strength::catalog_json()),
-            "perft" => { let d = w.get(1).and_then(|x| x.parse().ok()).unwrap_or(1); println!("nodes {}", e.board.perft(d)); }
-            "eval" => println!("eval {}", crate::eval::evaluate(&e.board)),
+            "perft" => { let d = w.get(1).and_then(|x| x.parse().ok()).unwrap_or(1); let mut total = 0;
+                for m in e.board.legal() { let n = e.board.make(m).map_or(0, |b| b.perft(u32::saturating_sub(d, 1))); total += n; println!("{}: {n}", uci(m)); }
+                println!("Nodes searched: {total}"); }
+            "eval" => println!("info string static eval {} (side to move, cp)", crate::eval::evaluate(&e.board)),
             "quit" => break,
-            _ => println!("info string unknown command {cmd}"),
+            _ => println!("info string Unknown command: {cmd}"),
         }
     }
     // On end of input, let a bounded search finish.
